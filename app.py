@@ -29,6 +29,9 @@ from turno import analisis, colas, config, etl, malla, pronostico, simulacion
 
 ROOT = Path(__file__).resolve().parent
 DB = Path(os.environ.get("TURNO_DB", ROOT / "work" / "turno.sqlite3"))
+HOST = os.environ.get("HOST", "127.0.0.1")
+PORT = int(os.environ.get("PORT", "8765"))
+SETUP_TOKEN = os.environ.get("TURNO_SETUP_TOKEN", "")
 MAX_BODY = 20 * 1024 * 1024
 
 
@@ -314,7 +317,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get("Content-Type", "").split(";")[0] != "application/json":
             return self.reply(415, {"error": "Se requiere JSON"})
         origin = self.headers.get("Origin")
-        if origin and origin != f"http://{self.headers.get('Host')}":
+        allowed_origins = {f"{scheme}://{self.headers.get('Host')}" for scheme in ("http", "https")}
+        if origin and origin not in allowed_origins:
             return self.reply(403, {"error": "Origen no permitido"})
         try:
             body = json.loads(self.rfile.read(length))
@@ -330,6 +334,10 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/setup":
             if con.execute("SELECT 1 FROM users LIMIT 1").fetchone():
                 return self.reply(403, {"error": "Configuración inicial completada"})
+            if HOST not in ("127.0.0.1", "localhost", "::1"):
+                supplied = str(body.get("setup_token", ""))
+                if not SETUP_TOKEN or not hmac.compare_digest(supplied, SETUP_TOKEN):
+                    return self.reply(403, {"error": "Se requiere la clave de instalación de Render"})
             username, password = str(body["username"]).strip(), str(body["password"])
             if len(username) < 3 or len(password) < 6:
                 raise ValueError("Usuario mínimo 3 caracteres y contraseña mínimo 6")
@@ -496,5 +504,5 @@ if __name__ == "__main__":
     if len(sys.argv) != 1:
         raise SystemExit("Uso: python app.py [--reset-password USUARIO]")
     connect().close()
-    print("Turno Inteligente: http://127.0.0.1:8765 (solo este equipo)", flush=True)
-    ThreadingHTTPServer(("127.0.0.1", 8765), Handler).serve_forever()
+    print(f"Turno Inteligente: http://{HOST}:{PORT}", flush=True)
+    ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
