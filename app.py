@@ -32,7 +32,7 @@ DB = Path(os.environ.get("TURNO_DB", ROOT / "work" / "turno.sqlite3"))
 HOST = os.environ.get("HOST", "127.0.0.1")
 PORT = int(os.environ.get("PORT", "8765"))
 SETUP_TOKEN = os.environ.get("TURNO_SETUP_TOKEN", "")
-MAX_BODY = 20 * 1024 * 1024
+MAX_BODY = 21 * 1024 * 1024  # 15 MB de Excel crecen ~33 % al codificarse en base64.
 
 
 def connect():
@@ -313,7 +313,7 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         length = int(self.headers.get("Content-Length", "0"))
         if length <= 0 or length > MAX_BODY:
-            return self.reply(413, {"error": "Archivo o solicitud demasiado grande (máximo 20 MB)"})
+            return self.reply(413, {"error": "Archivo demasiado grande (máximo 15 MB de Excel)"})
         if self.headers.get("Content-Type", "").split(";")[0] != "application/json":
             return self.reply(415, {"error": "Se requiere JSON"})
         origin = self.headers.get("Origin")
@@ -400,7 +400,8 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("Ya existe una malla publicada para ese día; no se reemplazó")
             con.execute("INSERT OR REPLACE INTO schedules VALUES (?,?,?,?,?)", (day, "borrador", cursor.lastrowid, json.dumps(plan, ensure_ascii=False), now()))
             con.execute("INSERT INTO decisions(at,username,action,detail) VALUES (?,?,?,?)", (now(), user["username"], "importación", f"{name}: {len(tur)} turnos; propuesta {day} ({solver})"))
-            return self.reply(200, {"ok": True, "day": day, "advisors": len(plan), "solver": solver})
+            return self.reply(200, {"ok": True, "day": day, "advisors": len(plan), "solver": solver,
+                                    "rows_count": len(tur), "offices": int(tur["oficina"].nunique())})
         if path in ("/api/plan", "/api/simulate"):
             latest = con.execute("SELECT i.id,d.payload FROM imports i JOIN dashboards d ON d.import_id=i.id ORDER BY i.id DESC LIMIT 1").fetchone()
             if not latest:
