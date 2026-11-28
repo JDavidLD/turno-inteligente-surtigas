@@ -1,1 +1,12 @@
 
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+work/
+*.xlsx
+*.xls
+*.sqlite3
+*.sqlite3-*
+.env
+.env.*

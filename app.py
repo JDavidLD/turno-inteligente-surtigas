@@ -15,6 +15,8 @@ import secrets
 import sqlite3
 import sys
 import tempfile
+import threading
+import traceback
 from datetime import datetime, timedelta
 from http import HTTPStatus
 from http.cookies import SimpleCookie
@@ -32,7 +34,12 @@ DB = Path(os.environ.get("TURNO_DB", ROOT / "work" / "turno.sqlite3"))
 HOST = os.environ.get("HOST", "127.0.0.1")
 PORT = int(os.environ.get("PORT", "8765"))
 SETUP_TOKEN = os.environ.get("TURNO_SETUP_TOKEN", "")
-MAX_BODY = 21 * 1024 * 1024  # 15 MB de Excel crecen ~33 % al codificarse en base64.
+MAX_BODY = 21 * 1024 * 1024  # 15 MB de Excel ocupan ~20 MB en base64.
+
+# Procesamiento del Excel en segundo plano: la petición responde de inmediato y la página
+# consulta /api/job. Solo un Excel a la vez, para no duplicar memoria en servidores pequeños.
+JOBS: dict[str, dict] = {}
+JOB_LOCK = threading.Lock()
 
 
 def connect():
@@ -79,13 +86,14 @@ def next_business_day(last):
     return day
 
 
-def make_plan(at, tur, roster):
+def make_plan(at, tur, roster, observed=None):
     """Propuesta para el siguiente día hábil con dotación del último día comparable."""
     last = tur["fecha"].max()
     day = next_business_day(last)
     active = tur[tur["estado"] != "CAN"]
     model = pronostico.ModeloDemanda(shrink=4).fit(active)
-    observed = analisis.dotacion_observada(at)
+    if observed is None:
+        observed = analisis.dotacion_observada(at)
     comparable = observed.loc[observed["fecha"].dt.day_of_week == day.day_of_week, "fecha"]
     reference_day = comparable.max() if not comparable.empty else last
     present = set(observed.loc[observed["fecha"] == reference_day, "asesor"])
@@ -96,17 +104,16 @@ def make_plan(at, tur, roster):
     demand = {o: model.predecir(o, day) for o in config.OFICINAS}
     service = tur[(tur["atendido"]) & (tur["atencion_total_s"] > 0)].groupby("oficina")["atencion_total_s"].mean() / 60
     aht = {o: float(service.get(o, 10)) for o in config.OFICINAS}
-    result = malla.generar_malla(advisors, demand, aht, ns, almuerzo=ns > 12, tiempo_s=12)
-    if result.estado not in ("OPTIMAL", "FEASIBLE"):
-        raise ValueError("El optimizador no encontró una malla viable")
+    result = malla.generar_malla(advisors, demand, aht, ns, almuerzo=ns > 12)
     plan = {a.codigo: {"base": a.base, "slots": result.asignacion[a.codigo]} for a in advisors}
     forecast = {o: [round(float(x), 2) for x in demand[o]] for o in config.OFICINAS}
     return day.strftime("%Y-%m-%d"), plan, result.estado, forecast
 
 
-def dashboard_from_report(at, tur, roster, forecast_day, forecast):
+def dashboard_from_report(at, tur, roster, forecast_day, forecast, dot=None):
     """Agregados anonimizados de la exportación, sin eventos individuales."""
-    dot = analisis.dotacion_observada(at)
+    if dot is None:
+        dot = analisis.dotacion_observada(at)
     staff = dot.groupby(["fecha", "oficina", "slot"])["asesor"].nunique()
     advisor_slots = dot.groupby(["fecha", "oficina", "slot"])["asesor"].apply(lambda x: sorted(set(x)))
     groups = {(pd.Timestamp(d), o): g for (d, o), g in tur.groupby(["fecha", "oficina"])}
@@ -192,6 +199,44 @@ def dashboard_from_report(at, tur, roster, forecast_day, forecast):
                     "cancelled": int((tur["estado"] == "CAN").sum()),
                     "mean_wait": round(float(served["espera_s"].mean() / 60), 1) if len(served) else 0},
         "slot_labels": config.SLOT_LABELS}
+
+
+def process_upload(job_id, name, tmp_path, username):
+    """Corre en un hilo aparte: ETL, malla, tablero y guardado en SQLite."""
+    job = JOBS[job_id]
+    try:
+        job["paso"] = "Leyendo el Excel de Digiturno…"
+        at, tur, roster = etl.cargar(str(tmp_path))
+        if tur.empty or tur["fecha"].nunique() < 5:
+            raise ValueError("Se requieren al menos cinco días hábiles de datos")
+        dot = analisis.dotacion_observada(at)
+        job["paso"] = "Calculando la malla propuesta…"
+        day, plan, solver, forecast = make_plan(at, tur, roster, dot)
+        job["paso"] = "Preparando el tablero…"
+        dashboard = dashboard_from_report(at, tur, roster, day, forecast, dot)
+        rows, first, last, offices = len(tur), str(tur["fecha"].min().date()), str(tur["fecha"].max().date()), int(tur["oficina"].nunique())
+        validate_plan(day, plan)
+        del at, tur, roster, dot
+        with connect() as con:
+            if con.execute("SELECT 1 FROM schedules WHERE day=? AND status='publicada'", (day,)).fetchone():
+                raise ValueError("Ya existe una malla publicada para ese día; no se reemplazó")
+            cursor = con.execute("INSERT INTO imports(imported_at,source_name,rows_count,first_date,last_date,offices) VALUES (?,?,?,?,?,?)",
+                (now(), name, rows, first, last, offices))
+            con.execute("INSERT INTO dashboards(import_id,payload) VALUES (?,?)", (cursor.lastrowid, json.dumps(dashboard, ensure_ascii=False)))
+            con.execute("INSERT OR REPLACE INTO schedules VALUES (?,?,?,?,?)", (day, "borrador", cursor.lastrowid, json.dumps(plan, ensure_ascii=False), now()))
+            con.execute("INSERT INTO decisions(at,username,action,detail) VALUES (?,?,?,?)", (now(), username, "importación", f"{name}: {rows} turnos; propuesta {day} ({solver})"))
+        job.update(estado="listo", paso="Listo", resultado={"day": day, "advisors": len(plan),
+                   "solver": solver, "rows_count": rows, "offices": offices})
+    except (ValueError, KeyError, RuntimeError) as exc:
+        job.update(estado="error", error=str(exc)[:240])
+    except Exception:
+        traceback.print_exc()
+        job.update(estado="error", error="Error interno al procesar el Excel. Revise los logs del servidor.")
+    finally:
+        try:
+            Path(tmp_path).unlink(missing_ok=True)
+        finally:
+            JOB_LOCK.release()
 
 
 def validate_plan(day, plan):
@@ -292,6 +337,12 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' https://tile.openstreetmap.org")
                 self.end_headers()
                 return self.wfile.write(data)
+            if path == "/api/job":
+                from urllib.parse import parse_qs
+                job = JOBS.get(parse_qs(urlparse(self.path).query).get("id", [""])[0])
+                if not job or job["usuario"] != user["username"]:
+                    return self.reply(404, {"error": "Proceso no encontrado (el servidor pudo reiniciarse); cargue el Excel de nuevo"})
+                return self.reply(200, {k: v for k, v in job.items() if k != "usuario"})
             if path == "/api/state":
                 imp = con.execute("SELECT * FROM imports ORDER BY id DESC LIMIT 1").fetchone()
                 dashboard = con.execute("SELECT payload FROM dashboards WHERE import_id=?", (imp["id"],)).fetchone() if imp and user["role"] == "coordinador" else None
@@ -327,6 +378,7 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, KeyError, TypeError, sqlite3.IntegrityError) as exc:
             return self.reply(400, {"error": str(exc)[:240]})
         except Exception:
+            traceback.print_exc()
             self.log_error("Error interno en %s", path)
             return self.reply(500, {"error": "Error interno. Revise la consola del servidor."})
 
@@ -383,25 +435,19 @@ class Handler(BaseHTTPRequestHandler):
             payload = base64.b64decode(body["data"], validate=True)
             if len(payload) > 15 * 1024 * 1024:
                 raise ValueError("Excel demasiado grande (máximo 15 MB)")
-            with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as tmp:
-                tmp.write(payload); tmp_path = Path(tmp.name)
+            if not JOB_LOCK.acquire(blocking=False):
+                return self.reply(409, {"error": "Ya se está procesando un Excel. Espere a que termine."})
             try:
-                at, tur, roster = etl.cargar(str(tmp_path))
-                if tur.empty or tur["fecha"].nunique() < 5:
-                    raise ValueError("Se requieren al menos cinco días hábiles de datos")
-                day, plan, solver, forecast = make_plan(at, tur, roster)
-                dashboard = dashboard_from_report(at, tur, roster, day, forecast)
-            finally:
-                tmp_path.unlink(missing_ok=True)
-            cursor = con.execute("INSERT INTO imports(imported_at,source_name,rows_count,first_date,last_date,offices) VALUES (?,?,?,?,?,?)",
-                (now(), name, len(tur), str(tur["fecha"].min().date()), str(tur["fecha"].max().date()), tur["oficina"].nunique()))
-            con.execute("INSERT INTO dashboards(import_id,payload) VALUES (?,?)", (cursor.lastrowid, json.dumps(dashboard, ensure_ascii=False)))
-            if con.execute("SELECT 1 FROM schedules WHERE day=? AND status='publicada'", (day,)).fetchone():
-                raise ValueError("Ya existe una malla publicada para ese día; no se reemplazó")
-            con.execute("INSERT OR REPLACE INTO schedules VALUES (?,?,?,?,?)", (day, "borrador", cursor.lastrowid, json.dumps(plan, ensure_ascii=False), now()))
-            con.execute("INSERT INTO decisions(at,username,action,detail) VALUES (?,?,?,?)", (now(), user["username"], "importación", f"{name}: {len(tur)} turnos; propuesta {day} ({solver})"))
-            return self.reply(200, {"ok": True, "day": day, "advisors": len(plan), "solver": solver,
-                                    "rows_count": len(tur), "offices": int(tur["oficina"].nunique())})
+                with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as tmp:
+                    tmp.write(payload); tmp_path = Path(tmp.name)
+                del payload, body
+                job_id = secrets.token_urlsafe(12)
+                JOBS[job_id] = {"estado": "procesando", "paso": "En cola…", "usuario": user["username"], "inicio": now()}
+                threading.Thread(target=process_upload, args=(job_id, name, tmp_path, user["username"]), daemon=True).start()
+            except Exception:
+                JOB_LOCK.release()
+                raise
+            return self.reply(202, {"ok": True, "job": job_id})
         if path in ("/api/plan", "/api/simulate"):
             latest = con.execute("SELECT i.id,d.payload FROM imports i JOIN dashboards d ON d.import_id=i.id ORDER BY i.id DESC LIMIT 1").fetchone()
             if not latest:
@@ -423,9 +469,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("No quedaron asesores disponibles")
                 ns = pronostico.n_slots(pd.Timestamp(target))
                 demand = {o: np.asarray(v, dtype=float) for o, v in office_forecast.items()}
-                result = malla.generar_malla(advisors, demand, context["aht"], ns, almuerzo=ns > 12, tiempo_s=12)
-                if result.estado not in ("OPTIMAL", "FEASIBLE"):
-                    raise ValueError("No se encontró una malla viable con esas ausencias")
+                result = malla.generar_malla(advisors, demand, context["aht"], ns, almuerzo=ns > 12)
                 plan = {a.codigo: {"base": a.base, "slots": result.asignacion[a.codigo]} for a in advisors}
                 con.execute("INSERT OR REPLACE INTO schedules VALUES (?,?,?,?,?)", (target, "borrador", latest["id"], json.dumps(plan, ensure_ascii=False), now()))
                 con.execute("INSERT INTO decisions(at,username,action,detail) VALUES (?,?,?,?)", (now(), user["username"], "malla regenerada", f"{target}: {len(advisors)} asesores; {len(absent)} ausencias ({result.estado})"))

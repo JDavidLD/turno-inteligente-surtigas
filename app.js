@@ -20,7 +20,41 @@ $('#day').onchange=renderSchedule;$('#advisor').onchange=renderSchedule;$('#slot
 function uploadStatus(kind,title,detail){const box=$('#uploadStatus');box.className='upload-status '+kind;$('#uploadStatusTitle').textContent=title;$('#uploadStatusDetail').textContent=detail;}
 function uploadToast(message,error=false){$('#uploadToastText').textContent=message;$('#uploadToast').className='upload-toast'+(error?' error':'');}
 $('#closeUploadToast').onclick=()=>$('#uploadToast').classList.add('hidden');
-$('#uploadForm').onsubmit=async e=>{e.preventDefault();const f=$('#excel').files[0];if(!f||f.size>15*1024*1024){uploadStatus('error','Archivo no válido','Seleccione un Excel .xlsx de hasta 15 MB.');return;}const button=$('#uploadBtn'),start=performance.now();button.disabled=true;button.textContent='Procesando archivo…';$('#uploadToast').classList.add('hidden');let timer;try{uploadStatus('loading','Leyendo '+f.name,'Preparando la exportación…');const data=await new Promise((resolve,reject)=>{const r=new FileReader();r.onload=()=>resolve(String(r.result).split(',')[1]);r.onerror=()=>reject(Error('No se pudo leer el archivo.'));r.readAsDataURL(f)});let seconds=0;uploadStatus('loading','Calculando la malla y los indicadores','Esto puede tardar según el tamaño del Excel. Tiempo transcurrido: 0 s.');timer=setInterval(()=>{$('#uploadStatusDetail').textContent=`Esto puede tardar según el tamaño del Excel. Tiempo transcurrido: ${++seconds} s.`},1000);const result=await api('upload',{name:f.name,data});clearInterval(timer);timer=null;await refresh();tab='schedule';render();const elapsed=Math.round((performance.now()-start)/1000);const message=`Archivo cargado: ${result.rows_count} turnos, ${result.offices} oficinas. Borrador del ${result.day} listo para ${result.advisors} asesores (${elapsed} s).`;uploadStatus('success','Carga completada',message);uploadToast(message);notice(message);$('#excel').value='';window.scrollTo({top:0,behavior:'smooth'});}catch(err){const message=err?.message||'No se pudo procesar el archivo.';uploadStatus('error','No se completó la carga',message);uploadToast('No se completó la carga: '+message,true);notice(message,true);}finally{if(timer)clearInterval(timer);button.disabled=false;button.textContent='Procesar y proponer malla';}};
+$('#uploadForm').onsubmit=async e=>{
+  e.preventDefault();
+  const f=$('#excel').files[0];
+  if(!f||f.size>15*1024*1024){uploadStatus('error','Archivo no válido','Seleccione un Excel .xlsx de hasta 15 MB.');return;}
+  const button=$('#uploadBtn'),start=performance.now();
+  button.disabled=true;
+  button.textContent='Procesando archivo…';
+  $('#uploadToast').classList.add('hidden');
+  let timer;
+  try{
+    uploadStatus('loading','Leyendo '+f.name,'Preparando la exportación…');
+    const data=await new Promise((resolve,reject)=>{const r=new FileReader();r.onload=()=>resolve(String(r.result).split(',')[1]);r.onerror=()=>reject(Error('No se pudo leer el archivo.'));r.readAsDataURL(f)});
+    const {job}=await api('upload',{name:f.name,data});
+    let seconds=0,phase='Procesando el Excel en el servidor…';
+    uploadStatus('loading','Procesando exportación',phase);
+    timer=setInterval(()=>{$('#uploadStatusDetail').textContent=`${phase} Tiempo transcurrido: ${++seconds} s.`},1000);
+    let result;
+    while(!result){
+      await new Promise(resolve=>setTimeout(resolve,2500));
+      const status=await api('job?id='+encodeURIComponent(job));
+      if(status.estado==='error')throw Error(status.error||'No se pudo procesar el Excel.');
+      if(status.estado==='listo'){result=status.resultado;break;}
+      phase=status.paso||phase;
+      $('#uploadStatusDetail').textContent=`${phase} Tiempo transcurrido: ${seconds} s.`;
+    }
+    clearInterval(timer);timer=null;
+    await refresh();tab='schedule';render();
+    const elapsed=Math.round((performance.now()-start)/1000);
+    const warning=result.solver.startsWith('SIN_OPTIMIZAR')?' Malla base sin optimizar: revísela antes de publicar.':'';
+    const message=`Archivo cargado: ${result.rows_count} turnos, ${result.offices} oficinas. Borrador del ${result.day} listo para ${result.advisors} asesores (${elapsed} s).${warning}`;
+    uploadStatus('success','Carga completada',message);uploadToast(message);notice(message);
+    $('#excel').value='';window.scrollTo({top:0,behavior:'smooth'});
+  }catch(err){const message=err?.message||'No se pudo procesar el archivo.';uploadStatus('error','No se completó la carga',message);uploadToast('No se completó la carga: '+message,true);notice(message,true);}
+  finally{if(timer)clearInterval(timer);button.disabled=false;button.textContent='Procesar y proponer malla';}
+};
 $('#saveEdit').onclick=()=>run(async()=>{await api('edit',{day:$('#day').value,advisor:$('#advisor').value,slot:+$('#slot').value,office:$('#office').value});await refresh();notice('Ajuste guardado y registrado.')});
 $('#publish').onclick=()=>run(async()=>{await api('publish',{day:$('#day').value});await refresh();notice('Malla publicada. Los colaboradores asociados podrán verla al iniciar sesión.')});
 $('#userForm').onsubmit=e=>{e.preventDefault();run(async()=>{await api('users',{username:$('#newUser').value,advisor:$('#newAdvisor').value,password:$('#newPassword').value});e.target.reset();await refresh();notice('Cuenta creada.')})};
