@@ -24,6 +24,7 @@ Reglas duras:
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import dataclass
 
 import numpy as np
@@ -34,6 +35,14 @@ from . import colas, config
 MAX_SLOTS_VIRTUALES = 18     # se permite apoyar otra oficina la jornada completa (hoy ya ocurre)
 COSTO_SLOT_VIRTUAL = 3.0     # minutos-cliente equivalentes
 COSTO_CAMBIO = 8.0
+# Recursos del optimizador. En servidores pequeños (ej. Render gratis: 512 MB y una fracción de CPU)
+# usar 1 hilo y un tope de tiempo de reloj: con 1 hilo y 5 s la malla queda prácticamente igual
+# que con 8 hilos, y 8 hilos en un solo núcleo usan más del doble de memoria.
+MAX_DESTINOS = int(os.getenv("MAX_DESTINOS", "4"))
+SOLVER_HILOS = int(os.getenv("SOLVER_HILOS", "1"))
+SOLVER_SEGUNDOS = float(os.getenv("SOLVER_SEGUNDOS", "8"))
+SOLVER_DETERMINISTA = os.getenv("SOLVER_DETERMINISTA", "0") == "1"   # solo para el pipeline de evaluación
+
 COSTO_VARIACION = 40.0       # por cada asesor de más o de menos en una oficina entre bloques
 BLOQUEAR_RIESGO = False      # True: una oficina en riesgo nunca presta asesores
 MAX_FRACCION_PRESTADA = 0.5  # a lo sumo la mitad de los asesores base de una oficina prestados a la vez
@@ -86,12 +95,12 @@ class ResultadoMalla:
     almuerzo: dict              # asesor -> slot de inicio (o None)
     asignacion: dict            # asesor -> lista[oficina] por franja ('' = almuerzo)
     capacidad: dict             # oficina -> np.array asesores por franja
-    costo_espera: float
+    costo_espera: float | None
     estado: str
 
 
 def generar_malla(asesores: list[Asesor], demanda: dict[str, np.ndarray], aht: dict[str, float],
-                  n_slots: int, almuerzo: bool = True, tiempo_s: float = 20.0,
+                  n_slots: int, almuerzo: bool = True, tiempo_s: float | None = None,
                   semilla: int = 0, historial: dict | None = None,
                   fijo: dict | None = None) -> ResultadoMalla:
     """historial: bloques virtuales acumulados por asesor en la semana (equidad/rotación).
@@ -107,7 +116,10 @@ def generar_malla(asesores: list[Asesor], demanda: dict[str, np.ndarray], aht: d
     base_de = {a.codigo: a.base for a in asesores}
     n_base = {o: sum(1 for a in asesores if a.base == o) for o in oficinas}
 
-    destinos = list(oficinas)
+    # Destinos de apoyo: las MAX_DESTINOS oficinas con más carga por asesor propio. Limitarlos
+    # reduce el modelo a menos de la mitad y el optimizador responde rápido en servidores lentos.
+    carga_rel = {o: dem_b[o].sum() * aht[o] / 60 / max(n_base[o], 0.5) for o in oficinas}
+    destinos = sorted(oficinas, key=lambda o: -carga_rel[o])[:MAX_DESTINOS]
     # Oficina en riesgo en un bloque: su carga esperada supera el 85 % de sus asesores base.
     # Una oficina en riesgo no presta asesores en ese bloque (la fila se arrastraría).
     en_riesgo = {(o, b): dem_b[o][b] * aht[o] / (B * config.SLOT_MIN) > 0.85 * max(n_base[o] - 0.5, 0.5)
@@ -230,15 +242,32 @@ def generar_malla(asesores: list[Asesor], demanda: dict[str, np.ndarray], aht: d
                + int(COSTO_CAMBIO * escala) * sum(cambios)
                + 5 * escala * max_v)
 
+    # Pista de arranque: cada asesor en su oficina, almuerzos rotados. Es una malla válida,
+    # así el optimizador tiene solución desde el primer instante aunque la CPU sea lenta.
+    base_alm = _almuerzos_rotados(asesores, opciones)
+    for a in asesores:
+        for k in opciones:
+            m.AddHint(L[a.codigo, k], int(base_alm[a.codigo] == k))
+        for b in range(nb):
+            for o in dict.fromkeys([a.base] + destinos):     # sin repetir: una pista por variable
+                if (a.codigo, o, b) in y:
+                    m.AddHint(y[a.codigo, o, b], int(o == a.base and base_alm[a.codigo] != b))
+
     solver = cp_model.CpSolver()
-    # El límite determinista podía consumir varias veces más tiempo real del indicado.
-    solver.parameters.max_time_in_seconds = tiempo_s
-    solver.parameters.num_workers = 8
+    tiempo_s = SOLVER_SEGUNDOS if tiempo_s is None else tiempo_s
+    if SOLVER_DETERMINISTA:
+        solver.parameters.max_deterministic_time = tiempo_s   # reproducible, pero sin tope de reloj
+    else:
+        solver.parameters.max_time_in_seconds = tiempo_s      # tope de reloj: nunca se cuelga
+    solver.parameters.num_workers = SOLVER_HILOS
     solver.parameters.random_seed = semilla
     st = solver.Solve(m)
     estado = solver.StatusName(st)
     if st not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-        raise RuntimeError(f"No se encontró malla factible: {estado}")
+        if fijo or st != cp_model.UNKNOWN:
+            raise RuntimeError(f"No se encontró malla factible: {estado}")
+        # Sin tiempo para optimizar: se entrega la malla base (válida) en lugar de fallar
+        return _malla_base(asesores, oficinas, base_alm, n_slots, B, estado)
 
     alm, asig = {}, {}
     cap = {o: np.zeros(n_slots, dtype=int) for o in oficinas}
@@ -297,9 +326,33 @@ def modo(desde: str, hacia: str) -> str:
     return "presencial" if distancia_km(desde, hacia) <= config.DISTANCIA_PRESENCIAL_KM else "virtual"
 
 
+def _almuerzos_rotados(asesores: list[Asesor], opciones: list[int]) -> dict:
+    """Bloque de almuerzo por asesor, rotando las opciones dentro de cada oficina."""
+    cont, out = {}, {}
+    for a in asesores:
+        i = cont.get(a.base, 0)
+        cont[a.base] = i + 1
+        out[a.codigo] = opciones[i % len(opciones)] if opciones else None
+    return out
+
+
+def _malla_base(asesores, oficinas, base_alm, n_slots, B, estado) -> ResultadoMalla:
+    cap = {o: np.zeros(n_slots, dtype=int) for o in oficinas}
+    alm, asig = {}, {}
+    for a in asesores:
+        kb = base_alm[a.codigo]
+        alm[a.codigo] = None if kb is None else kb * B
+        fila = ["" if kb is not None and s // B == kb else a.base for s in range(n_slots)]
+        for s, o in enumerate(fila):
+            if o:
+                cap[o][s] += 1
+        asig[a.codigo] = fila
+    return ResultadoMalla(alm, asig, cap, None, f"SIN_OPTIMIZAR ({estado})")
+
+
 def replanificar_dia(asesores: list[Asesor], pred_dia: dict[str, np.ndarray], real_dia: dict[str, np.ndarray],
                      aht: dict[str, float], n_slots: int, almuerzo: bool, modelo_recal,
-                     horas_replan: tuple[int, ...] = (4, 8, 12), tiempo_s: float = 15.0,
+                     horas_replan: tuple[int, ...] = (4, 8, 12), tiempo_s: float | None = None,
                      historial: dict | None = None) -> tuple[ResultadoMalla, list[ResultadoMalla]]:
     """Plan del día anterior + re-planeación intradía (09:30, 11:30, 13:30).
 
