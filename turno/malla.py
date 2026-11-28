@@ -231,7 +231,8 @@ def generar_malla(asesores: list[Asesor], demanda: dict[str, np.ndarray], aht: d
                + 5 * escala * max_v)
 
     solver = cp_model.CpSolver()
-    solver.parameters.max_deterministic_time = tiempo_s   # resultado reproducible
+    # El límite determinista podía consumir varias veces más tiempo real del indicado.
+    solver.parameters.max_time_in_seconds = tiempo_s
     solver.parameters.num_workers = 8
     solver.parameters.random_seed = semilla
     st = solver.Solve(m)

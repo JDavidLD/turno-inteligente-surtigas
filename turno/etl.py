@@ -66,7 +66,8 @@ def slot_de(ts: pd.Series) -> pd.Series:
 
 
 def leer_reporte(path: str) -> pd.DataFrame:
-    raw = pd.read_excel(path)
+    # La exportación trae más de cien columnas; solo hacen falta las del modelo.
+    raw = pd.read_excel(path, usecols=lambda column: column in COLS)
     # El reporte trae dos columnas 'Fecha'; usamos los tiempos completos.
     df = raw[list(COLS)].rename(columns=COLS).copy()
     for c in ("llegada", "inicio_atencion", "fin_atencion"):
